@@ -237,7 +237,7 @@ flowchart TB
         B1[src/client/browser.ts<br/>WebCrypto AES-GCM]
         B2[CompressionStream<br/>async gzip]
         B3[SecureClient<br/>auto-rotate keys]
-        B4[@noble KEM<br/>ML-KEM + X25519]
+        B4["Noble KEM<br/>ML-KEM + X25519"]
     end
     PROTO --> SERVER
     PROTO --> BROWSER
