@@ -14,17 +14,35 @@
   },
   "keywords": [
     "encryption",
-    "aes-gcm",
-    "ml-kem",
+    "e2e-encryption",
     "post-quantum",
+    "ml-kem",
+    "kyber",
+    "mcell",
     "hybrid-encryption",
-    "forward-secrecy",
+    "aes-gcm",
+    "x25519",
+    "hmac",
+    "replay-protection",
+    "vault",
+    "gcp-kms",
+    "kms",
+    "hashicorp-vault",
     "express",
     "fastify",
     "koa",
     "nextjs",
     "nestjs",
-    "middleware"
+    "middleware",
+    "backend",
+    "frontend",
+    "browser",
+    "websocket",
+    "streaming",
+    "typescript",
+    "node",
+    "security",
+    "cryptography"
   ],
   "main": "./dist/index.cjs",
   "types": "./dist/index.d.ts",
@@ -56,21 +74,16 @@
     "./v3/browser": {
       "types": "./dist/browser.d.mts",
       "default": "./dist/browser.browser.mjs"
-    },
-    "./v3/atomic": {
-      "types": "./dist/server.d.ts",
-      "node": {
-        "import": "./dist/server.mjs",
-        "require": "./dist/server.cjs"
-      }
     }
   },
   "files": [
     "dist",
     "README.md",
-    "README.v3.md",
     "LICENSE"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsup",
     "typecheck": "tsc --noEmit",
@@ -95,6 +108,7 @@
     "ioredis": "^5.x"
   },
   "peerDependenciesMeta": {
+    "express": { "optional": true },
     "fastify": { "optional": true },
     "koa": { "optional": true },
     "next": { "optional": true },
