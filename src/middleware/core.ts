@@ -16,6 +16,7 @@ import {
   E,
   CryptoSecureError,
   decryptV3Envelope,
+  decryptV3EnvelopeWithRoot,
   encryptV3Envelope,
   generateKemKeyset,
   MemoryReplayStore,
@@ -244,14 +245,30 @@ export function createMiddlewareCore(options: MiddlewareOptions): CreateCoreResu
           writerError(writer, 409, E.STALE_KID, "session bound to rotated keyset");
           return { done: true };
         }
-        // Envelope decrypt
+        // Envelope decrypt — KMS-native path preferred when provider supplies it
         let decrypted: unknown;
         if (decryptRequestBody && req.body && (req.body as { v?: unknown }).v === 3) {
           try {
-            const kid = (req.body as { kid?: string }).kid ?? "";
-            const secret = await resolveSecret(options.provider, kid);
-            const out = await decryptV3Envelope(req.body, { secret, replayStore });
-            decrypted = out;
+            const env = req.body as { kid?: string; epoch?: number; eky: string; ekx: string };
+            const kid = env.kid ?? "";
+            if (typeof options.provider.decapsulate === "function") {
+              const epoch = options.provider ?
+                ((await options.provider.getKemKeyset()).epoch ?? 1) : 1;
+              decrypted = await decryptV3EnvelopeWithRoot(req.body, {
+                replayStore,
+                maxPayloadBytes: undefined,
+              }, async () =>
+                options.provider.decapsulate!(kid, {
+                  eky: env.eky,
+                  ekx: env.ekx,
+                  kid,
+                  epoch,
+                }),
+              );
+            } else {
+              const secret = await resolveSecret(options.provider, kid);
+              decrypted = await decryptV3Envelope(req.body, { secret, replayStore });
+            }
           } catch (e) {
             const ce = e as CryptoSecureError;
             const status = ce?.code === E.STALE_KID ? 409 : 400;

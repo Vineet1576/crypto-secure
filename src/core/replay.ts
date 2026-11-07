@@ -99,23 +99,28 @@ export function newSessionId(): string {
 /** Replay-store backends. */
 export interface ReplayStore {
   /** `true` if (sid, cn) is fresh & accepted and counter advanced. */
-  checkAndAdvance(sid: string, cn: number, now: number): boolean;
+  checkAndAdvance(sid: string, cn: number, now: number): boolean | Promise<boolean>;
   /** Session scope: token exp bounds the window we track counters for. */
-  setExpiry(sid: string, exp: number, now: number): void;
+  setExpiry(sid: string, exp: number, now: number): void | Promise<void>;
   prune?(now: number): void;
+}
+
+/** Async-capable replay store (e.g. RedisReplayStore). */
+export interface AsyncReplayStore extends ReplayStore {
+  checkAndAdvanceAsync(sid: string, cn: number): Promise<boolean>;
 }
 
 /**
  * Structured error surface for a rejected (sid, cn):
  * `E_REPLAY` — duplicate or rewound counter.
  */
-export function assertFreshReplay(
+export async function assertFreshReplay(
   meta: V3Meta,
   store: ReplayStore,
   opts?: { now?: number },
-): void {
+): Promise<void> {
   const now = opts?.now ?? Date.now();
-  const accepted = store.checkAndAdvance(meta.sid, meta.cn, now);
+  const accepted = await store.checkAndAdvance(meta.sid, meta.cn, now);
   if (!accepted) {
     throw new CryptoSecureError(E.REPLAY, "request replayed or counter invalid");
   }

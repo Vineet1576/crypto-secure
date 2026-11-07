@@ -17,9 +17,11 @@ import { utf8ToBytes, constantTimeEqual } from "../encoding";
 import { randomBytes, secureZero } from "../memory";
 import {
   generateKemKeyset,
+  decapsulate as kemDecapsulate,
   type KemKeyset,
   type KemKeysetSecret,
 } from "../kem/hybrid-kem";
+import type { Secret } from "../memory";
 
 export interface SignRequest {
   keyRef: string;
@@ -42,6 +44,15 @@ export interface KeyProvider {
   sign(req: SignRequest): Promise<Uint8Array>;
   /** Verify a signature over `bytes`. */
   verify(req: { keyRef: string; bytes: Uint8Array; sig: Uint8Array }): Promise<boolean>;
+  /**
+   * KMS-native decapsulation when the raw secret is never exposed
+   * (envelope-wrapped at rest in Vault/GCP KMS). When present, the
+   * middleware prefers it over `getKemSecret`.
+   */
+  decapsulate?(
+    kid: string,
+    encap: { eky: string; ekx: string; kid: string; epoch: number },
+  ): Promise<Secret>;
   /** Release any in-memory secret material. */
   dispose?(): void | Promise<void>;
 }
@@ -81,6 +92,18 @@ export class LocalKeyProvider implements KeyProvider {
   async getKemSecret(kid: string): Promise<KemKeysetSecret | null> {
     if (this.current && this.current.keyset.kid === kid) return this.current.secret;
     return null;
+  }
+
+  /** Local decapsulation (in-memory keys). */
+  async decapsulate(
+    kid: string,
+    encap: { eky: string; ekx: string; kid: string; epoch: number },
+  ): Promise<Secret> {
+    const secret = await this.getKemSecret(kid);
+    if (!secret) {
+      throw new CryptoSecureError(E.STALE_KID, "keyset not held locally");
+    }
+    return kemDecapsulate(secret, encap);
   }
 
   async sign(req: SignRequest): Promise<Uint8Array> {

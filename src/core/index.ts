@@ -43,6 +43,7 @@ export {
   MemoryReplayStore,
   StatelessReplayStore,
   type ReplayStore,
+  type AsyncReplayStore,
   type SessionTokenPayload,
   type Signer,
   type Verifier,
@@ -52,11 +53,23 @@ export {
   LocalKeyProvider,
   type SignRequest,
 } from "./keys/provider";
+export { VaultTransitProvider, type VaultTransitOptions } from "./keys/vault";
+export { GcpKmsAutokeyProvider, InMemoryBlobStore, type GcpKmsOptions, type KeysetBlobStore } from "./keys/gcp";
+export { RedisReplayStore, type RedisLike } from "./replay-redis";
 export {
   encryptV3Envelope,
   decryptV3Envelope,
+  decryptV3EnvelopeWithRoot,
   checkSessionBinding,
   type EncryptEnvelopeOptions,
   type DecryptEnvelopeOptions,
 } from "./envelope";
 export { toB64u, fromB64u } from "./encoding";
+export {
+  CHUNK_BYTES,
+  encodeStreamPrefix,
+  decodeStreamPrefix,
+  decryptStreamChunk,
+  startStreamEncrypt,
+  type StreamHeader,
+} from "./stream";

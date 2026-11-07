@@ -10,7 +10,7 @@ const base = {
 };
 
 export default [
-  // Node entry (v3 core + middleware + client for Node)
+  // Backward-compatible Node entry (legacy root + v3 core surface)
   {
     entry: ["src/index.ts"],
     format: ["cjs", "esm"],
@@ -19,7 +19,16 @@ export default [
     },
     ...base,
   },
-  // Browser-safe client bundle (no node:crypto/node:zlib in the graph)
+  // Multi-framework server build
+  {
+    entry: ["src/server.ts"],
+    format: ["cjs", "esm"],
+    outExtension({ format }) {
+      return { js: format === "cjs" ? ".cjs" : ".mjs" };
+    },
+    ...base,
+  },
+  // Client / browser bundle (no node:crypto/node:zlib in the graph)
   {
     entry: ["src/client/browser.ts"],
     format: ["esm"],

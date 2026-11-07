@@ -43,7 +43,7 @@ import {
   restorePlaintext,
   type CompressionMode,
 } from "./compression";
-import { assertFreshReplay, type ReplayStore } from "./replay";
+import { assertFreshReplay, type ReplayStore, type AsyncReplayStore } from "./replay";
 import { defaultAead } from "./aead-node";
 import type { AEAD } from "./aead";
 
@@ -162,7 +162,7 @@ export async function decryptV3Envelope(
 
   try {
     // 3. replay check BEFORE any decapsulation work
-    assertFreshReplay(env.meta, opts.replayStore);
+    await assertFreshReplay(env.meta, opts.replayStore);
 
     // 4. hybrid decapsulation → root → envelope key
     const root = decapsulate(opts.secret, {
@@ -218,6 +218,67 @@ export async function decryptV3Envelope(
     }
   } catch (e) {
     // Normalize provider/KEM-layer errors into wire-level codes.
+    if (e instanceof CryptoSecureError) throw e;
+    throw new CryptoSecureError(E.BAD_ENVELOPE, "envelope rejected");
+  } finally {
+    secureZero(aad);
+  }
+}
+
+/**
+ * Decrypt using an externally-obtained root secret (KMS-provided decapsulate
+ * result). Keeps the envelope layer independent of how the root was derived.
+ */
+export async function decryptV3EnvelopeWithRoot(
+  raw: unknown,
+  opts: Omit<DecryptEnvelopeOptions, "secret">,
+  deriveRoot: () => Promise<Secret> | Secret,
+): Promise<unknown> {
+  const env = parseV3Envelope(raw);
+  const aead = opts.aead ?? defaultAead;
+  const aad = buildAAD(env.meta, env.kid, opts.ctx);
+  try {
+    await assertFreshReplay(env.meta, opts.replayStore);
+    const rootOrPromise = deriveRoot();
+    const root = rootOrPromise instanceof Promise ? await rootOrPromise : rootOrPromise;
+    try {
+      const key = envelopeKey(root);
+      try {
+        const iv = fromB64u(env.iv);
+        const tag = fromB64u(env.t);
+        const ct = fromB64u(env.ct);
+        if (iv.length !== SIZES.iv || tag.length !== SIZES.tag) {
+          throw new CryptoSecureError(E.BAD_ENVELOPE, "envelope iv/tag size");
+        }
+        let body!: Uint8Array;
+        try {
+          body = await aead.open({ key, iv, ct, tag, aad });
+        } catch (e) {
+          if (CryptoSecureError.is(e, E.AUTH)) throw e;
+          throw new CryptoSecureError(E.AUTH, "cipher authentication failed");
+        }
+        try {
+          const inner = restorePlaintext(body, env.cd, env.pl, opts.maxPayloadBytes);
+          try {
+            const text = bytesToUtf8(inner);
+            try {
+              return JSON.parse(text) as unknown;
+            } catch {
+              throw new CryptoSecureError(E.BAD_ENVELOPE, "plaintext not json");
+            }
+          } finally {
+            secureZero(inner);
+          }
+        } finally {
+          secureZero(body);
+        }
+      } finally {
+        secureZero(key);
+      }
+    } finally {
+      root.dispose();
+    }
+  } catch (e) {
     if (e instanceof CryptoSecureError) throw e;
     throw new CryptoSecureError(E.BAD_ENVELOPE, "envelope rejected");
   } finally {
