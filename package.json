@@ -37,6 +37,10 @@
         "require": "./dist/index.cjs"
       },
       "default": "./dist/index.mjs"
+    },
+    "./v3/browser": {
+      "types": "./dist/browser.d.mts",
+      "default": "./dist/browser.browser.mjs"
     }
   },
   "files": [
@@ -69,7 +73,11 @@
     "express": "^4.x || ^5.x"
   },
   "devDependencies": {
+    "@types/express": "^5.0.6",
     "@types/node": "^26.6.6",
+    "@types/supertest": "^7.2.1",
+    "express": "^4.22.3",
+    "supertest": "^7.3.2",
     "tsup": "^9.0.0",
     "tsx": "^4.23.15",
     "typescript": "5.9",

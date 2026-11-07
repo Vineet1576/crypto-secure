@@ -1,8 +1,8 @@
 /**
  * crypto-secure v3 — authenticated encryption abstraction.
  *
- * `AEAD` is the interface both the Node and browser implementations
- * satisfy; the v3 core only speaks this contract.
+ * Async contract so the browser (Web Crypto) backend satisfies it natively;
+ * the Node backend wraps its synchronous GCM (negligible overhead).
  */
 
 export interface SealArgs {
@@ -22,7 +22,7 @@ export interface OpenArgs {
 
 export interface AEAD {
   readonly name: string;
-  seal(args: SealArgs): { ct: Uint8Array; tag: Uint8Array };
-  /** Throws `CryptoSecureError(E.AUTH)` on authentication failure. */
-  open(args: OpenArgs): Uint8Array;
+  seal(args: SealArgs): Promise<{ ct: Uint8Array; tag: Uint8Array }>;
+  /** Rejects with `CryptoSecureError(E.AUTH)` on authentication failure. */
+  open(args: OpenArgs): Promise<Uint8Array>;
 }

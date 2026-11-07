@@ -27,6 +27,8 @@ export const E = {
   DEV_ONLY: "E_DEV_ONLY",
   /** Encoding/decoding failure (JSON, UTF-8, base64url). */
   ENCODE: "E_ENCODE",
+  /** Server keyset changed while TOFU-pinned — rotation must be verified. */
+  KEYSET_PIN: "E_KEYSET_PIN",
   /** Unexpected internal invariant violation. */
   INTERNAL: "E_INTERNAL",
 } as const;

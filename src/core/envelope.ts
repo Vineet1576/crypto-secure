@@ -115,7 +115,7 @@ export async function encryptV3Envelope(
         const aad = buildAAD(meta, opts.keyset.kid, opts.ctx);
         let sealed: { ct: Uint8Array; tag: Uint8Array };
         try {
-          sealed = aead.seal({ key, iv, plaintext: processed.body, aad });
+          sealed = await aead.seal({ key, iv, plaintext: processed.body, aad });
         } finally {
           secureZero(aad);
         }
@@ -144,10 +144,10 @@ export async function encryptV3Envelope(
   }
 }
 
-export function decryptV3Envelope(
+export async function decryptV3Envelope(
   raw: unknown,
   opts: DecryptEnvelopeOptions,
-): unknown {
+): Promise<unknown> {
   // 1. structural validation (throws E_BAD_ENVELOPE / E_LIMIT)
   const env = parseV3Envelope(raw);
   if (env.kid !== opts.secret.kid) {
@@ -184,7 +184,7 @@ export function decryptV3Envelope(
         // 5. GCM open — E_AUTH on any tamper (AAD, tag, ct, key all covered)
         let body!: Uint8Array;
         try {
-          body = aead.open({ key, iv, ct, tag, aad });
+          body = await aead.open({ key, iv, ct, tag, aad });
         } catch (e) {
           if (CryptoSecureError.is(e, E.AUTH)) throw e;
           throw new CryptoSecureError(E.AUTH, "cipher authentication failed");
