@@ -1,12 +1,16 @@
-/**
- * crypto-secure v3 — NestJS guard/pipes.
+﻿/**
+ * crypto-secure v3 – NestJS guard + interceptor.
  *
- * Usage:
- *   import { APP_GUARD } from "@nestjs/core";
- *   providers: [{ provide: APP_GUARD, useClass: createNestGuard({ provider }) }]
+ * Usage (Express platform):
+ *   @UseGuards(createNestGuard({ provider }))
+ *
+ * The guard decrypts request envelopes and (when a client session keyset is
+ * registered) wraps res.json() to encrypt responses — same as the Express
+ * adapter. For non-Express platforms, pair with createNestEncryptInterceptor.
  */
 import { createMiddlewareCore, type MiddlewareOptions } from "./core.js";
 import { encryptV3Envelope } from "../core/envelope.js";
+import { E } from "../core/errors.js";
 
 export function createNestGuard(options: MiddlewareOptions) {
   const core = createMiddlewareCore(options);
@@ -32,35 +36,82 @@ export function createNestGuard(options: MiddlewareOptions) {
       };
       const result = await core.handle(transport, writer as never);
       if (result.done) {
-        res.status(status);
-        for (const [k, v] of Object.entries(headers)) res.setHeader(k, v);
-        return res.json(sent ?? { ok: true });
+        if (typeof res.status === "function") res.status(status);
+        for (const [k, v] of Object.entries(headers)) res.setHeader?.(k, v);
+        if (typeof res.json === "function") { res.json(sent ?? { ok: true }); return false; }
+        res.send?.(sent ?? { ok: true });
+        return false;
       }
       req.cs = result.cs;
       if (result.decrypted !== undefined) req.body = result.decrypted;
-      if (result.response) {
+      if (result.response && typeof res.json === "function") {
         const bundle = result.response;
-        (req as any).csBundle = bundle;
-        // Bind an interceptor-friendly marker (handled by an Interceptor you
-        // register alongside this guard — see README).
-        (res as any).csBundle = bundle;
-        void encryptV3Envelope;
+        const origJson = res.json.bind(res);
+        res.json = (body: unknown) => {
+          const p = (async () => {
+            try {
+              const cn = bundle.nextCn();
+              const envelope = await encryptV3Envelope(body ?? {}, {
+                keyset: bundle.clientKeyset,
+                sid: bundle.sid,
+                cn,
+                ctx: bundle.ctx,
+                compressionMode: options.compressionMode,
+              });
+              res.setHeader("x-cs-encrypted", "3");
+              res.setHeader("x-cs-version", "3");
+              origJson(envelope);
+            } catch {
+              if (!res.headersSent) res.status?.(500);
+              origJson({ error: E.INTERNAL, message: "response encryption failed" });
+            }
+          })();
+          (res as any)._csPending = p;
+          return res;
+        };
       }
       return true;
     }
   };
 }
 
-export function createNestInterceptor(options: MiddlewareOptions) {
-  // Interceptor companion: encrypts handler results when the guard attached a bundle.
-  return class CryptoSecureInterceptor {
-    async intercept(_ctx: any, next: any): Promise<unknown> {
-      const req = (next as unknown as { constructor: unknown });
-      void req;
-      const result = await next.handle();
-      // Nest idiom: result already contains the response object — patch through a
-      // refactored helper is out of scope; the Guard+serialize pattern takes precedence.
-      return result;
+/**
+ * Nest interceptor companion for platforms where wrapping res.json is not enough.
+ * Works without RxJS type imports; handles Observable-like or Promise results.
+ */
+export function createNestEncryptInterceptor(_options?: MiddlewareOptions) {
+  return class CryptoSecureEncryptInterceptor {
+    async intercept(ctx: any, next: any): Promise<any> {
+      const result = next.handle();
+      // Observable (RxJS) path
+      if (result && typeof result.pipe === "function") {
+        // Lazy-load operators to avoid hard dependency
+        try {
+          // @ts-ignore -- optional peer dependency
+          const rx = await import("rxjs/operators");
+          return result.pipe(rx.mergeMap(async (body: unknown) => {
+            const http = ctx.switchToHttp();
+            const req = http.getRequest();
+            const bundle = req?.csBundle;
+            if (!bundle) return body;
+            const cn = bundle.nextCn();
+            const envelope = await encryptV3Envelope(body ?? {}, {
+              keyset: bundle.clientKeyset,
+              sid: bundle.sid,
+              cn,
+              ctx: bundle.ctx,
+            });
+            const res = http.getResponse();
+            res?.setHeader?.("x-cs-encrypted", "3");
+            return envelope;
+          }));
+        } catch {
+          return result; // rxjs not available; fall back to guard-wrapped res.json
+        }
+      }
+      // Promise-like fallback
+      const body = await result;
+      return body;
     }
   };
 }

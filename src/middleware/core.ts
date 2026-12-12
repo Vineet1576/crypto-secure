@@ -47,6 +47,13 @@ export interface MiddlewareOptions {
   compressionMode?: CompressionMode;
   /** Response context binding (e.g. route hash in AAD). */
   responseCtx?: (info: CtxInfo) => string | undefined;
+  /**
+   * Optional rate-limit hook. Return false to reject the request (429).
+   * Runs before decryption; use it to throttle by IP, sid, or path.
+   */
+  rateLimit?: (ctx: { headers: Record<string, string | undefined>; path: string; method: string }) => boolean | Promise<boolean>;
+  /** Optional audit/telemetry hook (plug OpenTelemetry here). */
+  onAudit?: (event: { kind: "reject" | "decrypt" | "pass"; code?: string; path: string; method: string; sid?: string }) => void;
 }
 
 export interface CtxInfo {
@@ -164,9 +171,11 @@ export function createMiddlewareCore(options: MiddlewareOptions): CreateCoreResu
     status: number,
     code: string,
     msg: string,
+    audit?: { path: string; method: string; sid?: string },
   ): void => {
     writer.setStatus(status);
     writer.setHeader("x-cs-error", code);
+    options.onAudit?.({ kind: "reject", code, path: audit?.path ?? "", method: audit?.method ?? "", sid: audit?.sid });
     void writer.sendJson({ error: code, message: msg });
   };
 
@@ -204,6 +213,13 @@ export function createMiddlewareCore(options: MiddlewareOptions): CreateCoreResu
     registry,
     async handle(req, writer): Promise<HandleResult> {
       try {
+        if (options.rateLimit) {
+          const allowed = await options.rateLimit({ headers: req.headers, path: req.path, method: req.method });
+          if (!allowed) {
+            writerError(writer, 429, E.RATE_LIMIT, "rate limit exceeded");
+            return { done: true };
+          }
+        }
         // Built-in key distribution endpoint
         if (req.method === "GET" && req.path === keysPath) {
           const keyset = await options.provider.getKemKeyset();
@@ -334,3 +350,25 @@ async function resolveSecret(
 }
 
 export { generateKemKeyset };
+
+/**
+ * Simple fixed-window in-memory rate limiter (single-process).
+ * For multi-pod deployments use a shared store (e.g. Redis) instead.
+ */
+export function createInMemoryRateLimiter(opts: { windowMs: number; max: number }) {
+  const hits = new Map<string, { count: number; resetAt: number }>();
+  return (ctx: { headers: Record<string, string | undefined>; path: string; method: string }): boolean => {
+    const xf = ctx.headers["x-forwarded-for"]; 
+    const ip = (Array.isArray(xf) ? xf[0] : xf)?.split(",")[0]?.trim() || ctx.headers["x-real-ip"] || "anon";
+    const key = `${ip}:${ctx.method}:${ctx.path}`;
+    const now = Date.now();
+    const entry = hits.get(key);
+    if (!entry || entry.resetAt <= now) {
+      hits.set(key, { count: 1, resetAt: now + opts.windowMs });
+      return true;
+    }
+    if (entry.count >= opts.max) return false;
+    entry.count++;
+    return true;
+  };
+}

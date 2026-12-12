@@ -11,6 +11,7 @@ export {
   type HandleResult,
   type RequestContext,
   type CtxInfo,
+  createInMemoryRateLimiter,
 } from "./middleware/core.js";
 export {
   createExpressMiddleware,

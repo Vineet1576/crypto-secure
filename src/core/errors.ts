@@ -29,6 +29,8 @@ export const E = {
   ENCODE: "E_ENCODE",
   /** Server keyset changed while TOFU-pinned — rotation must be verified. */
   KEYSET_PIN: "E_KEYSET_PIN",
+  /** Rate limit exceeded. */
+  RATE_LIMIT: "E_RATE_LIMIT",
   /** Unexpected internal invariant violation. */
   INTERNAL: "E_INTERNAL",
 } as const;
