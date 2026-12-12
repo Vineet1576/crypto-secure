@@ -325,7 +325,23 @@ const provider = new LocalKeyProvider();
 app.use(createExpressMiddleware({ provider }).middleware);
 ```
 
-> ⚠️ `LocalKeyProvider` **throws in `NODE_ENV=production`** — use Vault or GCP KMS for any deployment.
+> Note: `LocalKeyProvider` **throws in `NODE_ENV=production`** - use Vault or GCP KMS for any deployment.
+
+### Hardening options (rate limit + audit hook)
+
+```ts
+import { createExpressMiddleware, createInMemoryRateLimiter } from "crypto-secure/v3/server";
+
+const limiter = createInMemoryRateLimiter({ windowMs: 60_000, max: 100 }); // per IP/method/path
+
+app.use(createExpressMiddleware({
+  provider,
+  rateLimit: limiter, // return false => 429 E_RATE_LIMIT
+  onAudit: (e) => console.log("[crypto-secure]", e), // { kind, code?, path, method, sid? }
+}).middleware);
+```
+
+> The built-in limiter is single-process. For multi-pod deployments use a shared store (e.g. Redis) behind the same `rateLimit` hook. `onAudit` is a minimal telemetry hook you can forward to OpenTelemetry/logging.
 
 ---
 
@@ -360,14 +376,17 @@ const { encryptStreamPump, decryptStreamPump } = await import("crypto-secure/v3/
 
 | Function | Description |
 |---|---|
-| `createExpressMiddleware({ provider })` | Returns `{ middleware, revokeSession, registrySize }` |
-| `createMiddlewareCore({ provider })` | Transport-agnostic middleware engine |
+| `createExpressMiddleware({ provider, ...options })` | Returns `{ middleware, revokeSession, registrySize }` |
+| `createMiddlewareCore({ provider, ...options })` | Transport-agnostic middleware engine |
 | `createFastifyPlugin({ provider })` | Fastify plugin factory |
 | `createKoaMiddleware({ provider })` | Koa middleware factory |
 | `createNextSecureHandler(handler, { provider })` | Next.js Route Handler wrapper |
-| `createNestGuard({ provider })` | NestJS guard factory |
-| `encryptStreamPump({ source, sink, … })` | Streaming encryption pump (Node streams) |
+| `createNestGuard({ provider })` | NestJS guard factory (decrypts + encrypts responses via `res.json` wrapper) |
+| `createInMemoryRateLimiter({ windowMs, max })` | Fixed-window limiter helper; returns a `rateLimit` hook (single-process) |
+| `encryptStreamPump({ source, sink, ... })` | Streaming encryption pump (Node streams) |
 | `decryptStreamPump({ source, secret })` | Streaming decryption pump |
+
+**Middleware options (core/Express):** `provider` (required), `decryptRequestBody`/`encryptResponseBody` (default `true`), `requireSession` (default `false`), `replayStore`, `routes` (`/crypto-secure/keys`, `/crypto-secure/session`), `sessionTtlSec`, `compressionMode`, `responseCtx`, `rateLimit(ctx) => boolean` (return `false` → `429 E_RATE_LIMIT`), `onAudit(event)` (telemetry hook: `{ kind, code?, path, method, sid? }`).
 
 ### Core (`crypto-secure`)
 
@@ -533,6 +552,12 @@ v3 compresses **only when it pays**, and always masks the result length.
 - **v2 until migration** — v2 envelopes remain ECDH-only and thus quantum-vulnerable; migrate clients to v3 for post-quantum guarantees.
 
 ---
+
+## Testing / Benchmark / CI
+
+- **Tests:** `npm test` (Vitest). Includes core, Express e2e, adapter e2e (Fastify/Koa/Next/Nest, mocked), decrypt/parse hardening + fuzz cases, a committed v3 golden interop vector (`tests/fixtures/v3-golden-vector.json`), browser WebCrypto smoke, and env-gated real Vault/GCP integration tests (`VAULT_ADDR`/`VAULT_TOKEN` or GCP env vars).
+- **Benchmark:** `npx tsx scripts/bench-v3.ts` (v3 keygen/encrypt/decrypt round-trip; PQC-dominated).
+- **CI:** `.github/workflows/ci.yml` runs typecheck + test + build + `npm pack --dry-run` on Node 20/22 (push/PR).
 
 ## Requirements
 
