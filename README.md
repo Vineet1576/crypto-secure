@@ -598,10 +598,37 @@ createExpressMiddleware({ provider, metrics });
 ```
 
 ### Edge Shield (app-layer recon defense)
+`createEdgeShield()` blocks common recon/scanner probes at the app layer (backup protection).  
+**Primary protection should still be WAF/Nginx/server rules.**
+
+#### Basic usage
 ```ts
 import { createEdgeShield } from "crypto-secure/server";
-app.use(createEdgeShield({ blockPaths: ["/.env", "/.git/config"], rateLimit: { windowMs: 60_000, max: 60 } }));
+
+app.use(createEdgeShield());
 ```
+
+#### Project-specific configuration (important)
+Every project can have different sensitive paths. You can customize what to block:
+
+```ts
+import { createEdgeShield } from "crypto-secure/server";
+
+app.use(createEdgeShield({
+  blockedPaths: ["/.env", "/.git", "/config.json", "/private", "/internal-admin"], // project-specific paths
+  honeypots: ["/admin/login", "/.env.bak", "/backup.zip"], // fake trap paths
+  blockStatus: 404, // 404 (hide existence) or 403
+  rateLimit: { windowMs: 60_000, max: 60 }, // per-IP request limit
+  tempBan: { threshold: 8, windowMs: 10 * 60_000, banMs: 30 * 60_000 }, // temp-ban repeat scanners
+  onAudit: (e) => console.log("[edge-shield]", e), // blocked_path/honeypot/rate_limit/scan_detected/temp_ban
+}));
+```
+
+**How it works (simple):**
+- Checks incoming request path.
+- If path matches a blocked/honeypot path, returns `404` (or `403`) and logs an audit event.
+- If an IP keeps probing/hitting limits, it can be temporarily banned.
+- This is an **app-layer backup**; also block these paths in Nginx/Cloudflare/WAF and do not keep secrets in public web roots.
 
 ### Encrypted local dev keystore (at rest)
 ```ts
@@ -777,11 +804,26 @@ v3 compresses **only when it pays**, and always masks the result length.
 - **Benchmark:** `npx tsx scripts/bench-v3.ts` (v3 keygen/encrypt/decrypt round-trip; PQC-dominated).
 - **CI/Release:** `.github/workflows/ci.yml` (typecheck + test + build + pack dry-run), `.github/workflows/release.yml` (build/test/SBOM/provenance publish), CodeQL workflow included.
 
+## Documentation
+
+- [Security Hardening Guide](docs/security-hardening.md) - Edge Shield, WAF/Nginx rules, strict mode, operational checklist.
+- [Migration Guide (v2 -> v3)](docs/migration-v2-to-v3.md) - migration notes and compatibility guidance.
+- [Constant-Time Audit](docs/constant-time-audit.md) - constant-time review notes.
+- [Constant-Time Audit Pass](docs/constant-time-audit-pass.md) - audit pass record.
+- [DoS / Resource Exhaustion](docs/dos-resource-exhaustion.md) - body/header/field limits, quotas, rate limits, safe errors.
+- [Key Rotation & Compromise Response](docs/key-rotation-and-compromise.md) - rotation, grace window, kid kill-switch, KMS notes.
+- [Session Hardening](docs/session-hardening.md) - refresh/revoke, nonce, ckf binding, max-use/quota controls.
+- [Error Leakage & Timing Safety](docs/error-leakage-and-timing.md) - safe errors, audit reasons, constant-time notes.
+- [Supply Chain & Release Security](docs/supply-chain-security.md) - CI/CodeQL/Semgrep/Dependabot/SBOM/provenance.
+- [Browser Runtime Hardening](docs/browser-runtime-hardening.md) - HTTPS/origin checks, TOFU pinning, CSP/XSS guidance.
+- [Streaming Security](docs/streaming-security.md) - chunk limits, sequence/final AAD binding, backpressure/timeouts.
+- [Assurance & Fuzzing](docs/assurance-and-fuzzing.md) - tests/fuzz/e2e/golden vectors and external OSS-Fuzz note.
+
 ## Requirements
 
 - **Node.js** >= 18 (uses `crypto`, `CompressionStream` in browsers, `node:` modules)
 - **Express** 4.x/5.x, **Fastify** 5.x, **Koa** 2.x/3.x, **Next.js** 14+/15, **NestJS** 10/11 (peer deps, `optional`)
-- **Browsers**: Chrome 80+, Firefox 110+, Safari 16.4+, Edge 80+ (Web Crypto + CompressionStream support)ream` + Web Crypto API)
+- **Browsers**: Chrome 80+, Firefox 110+, Safari 16.4+, Edge 80+ (Web Crypto + CompressionStream support)
 
 ---
 

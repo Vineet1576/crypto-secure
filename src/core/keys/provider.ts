@@ -78,7 +78,8 @@ export class LocalKeyProvider implements KeyProvider {
   private rotationTimer?: ReturnType<typeof setInterval>;
   private rotationMeta: Array<{ kid: string; epoch: number; createdAt: number; retiredAt?: number; disabled?: boolean }> = [];
 
-  constructor(opts?: { devSecret?: Uint8Array; keysetTtlSec?: number; rotationIntervalSec?: number }) {
+  private onAudit?: (event: { kind: "rotation" | "kill_kid"; kid?: string; epoch?: number; at: number }) => void;
+  constructor(opts?: { devSecret?: Uint8Array; keysetTtlSec?: number; rotationIntervalSec?: number; onAudit?: (event: { kind: "rotation" | "kill_kid"; kid?: string; epoch?: number; at: number }) => void }) {
     if (LocalKeyProvider.isProductionEnv()) {
       throw new CryptoSecureError(
         E.DEV_ONLY,
@@ -90,6 +91,7 @@ export class LocalKeyProvider implements KeyProvider {
     this.keysetSignPriv = randomBytes(32);
     this.keysetSignPub = ed25519.getPublicKey(this.keysetSignPriv);
     this.ttl = opts?.keysetTtlSec ?? 86_400;
+    this.onAudit = opts?.onAudit;
     if (opts?.rotationIntervalSec && opts.rotationIntervalSec > 0) {
       this.rotationTimer = setInterval(() => { try { this.rotateKeyset(); } catch {} }, opts.rotationIntervalSec * 1000);
       (this.rotationTimer as any).unref?.();
@@ -166,10 +168,12 @@ export class LocalKeyProvider implements KeyProvider {
       const prev = this.current;
       const m = this.rotationMeta.find((x) => x.kid === prev.keyset.kid && !x.retiredAt);
       if (m) m.retiredAt = Date.now();
-      this.previous = prev; // dual-decrypt grace window
+      this.previous = prev; // dual-decrypt grace window (previous kid still decryptable until kill/replace)
     }
     this.current = generateKemKeyset({ ttlSec: this.ttl });
-    this.rotationMeta.push({ kid: this.current.keyset.kid, epoch: this.current.keyset.epoch ?? 1, createdAt: Date.now() });
+    const meta = { kid: this.current.keyset.kid, epoch: this.current.keyset.epoch ?? 1, createdAt: Date.now() };
+    this.rotationMeta.push(meta);
+    this.onAudit?.({ kind: "rotation", kid: meta.kid, epoch: meta.epoch, at: meta.createdAt });
   }
 
   /** Kill-switch: disable a kid from being used for decrypt. */
@@ -179,6 +183,7 @@ export class LocalKeyProvider implements KeyProvider {
     if (m) m.disabled = true;
     if (this.current?.keyset.kid === kid) this.current = null;
     if (this.previous?.keyset.kid === kid) this.previous = null;
+    this.onAudit?.({ kind: "kill_kid", kid, at: Date.now() });
   }
 
   getRotationMetadata() {

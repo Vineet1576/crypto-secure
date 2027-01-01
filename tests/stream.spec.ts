@@ -29,7 +29,7 @@ describe("streaming envelope", () => {
     const { header, offset } = decodeStreamPrefix(new Uint8Array(prefixPlus));
     expect(header.kid).toBe("stream-a");
     const firstChunk = prefixPlus.subarray(offset, offset + CHUNK_BYTES + 16);
-    const plaintext = await decryptStreamChunk({ secret, header, index: 0, wireChunk: new Uint8Array(firstChunk) });
+    const plaintext = await decryptStreamChunk({ secret, header, index: 0, wireChunk: new Uint8Array(firstChunk), isFinal: true });
     expect(plaintext.length).toBe(CHUNK_BYTES);
     expect(plaintext[0]).toBe(0xaa);
   });

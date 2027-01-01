@@ -29,6 +29,10 @@ export interface SessionTokenPayload {
   kid: string;
   /** optional multi-tenant context */
   tenant?: string;
+  /** optional client key fingerprint binding (anti-token-theft/mixup) */
+  ckf?: string;
+  /** optional one-time token id */
+  jti?: string;
 }
 
 const TOKEN_PREFIX = "cs3";
@@ -79,7 +83,16 @@ export async function verifySessionToken(
   ) {
     throw new CryptoSecureError(E.BAD_SESSION, "session token payload invalid");
   }
+  if (payload.ckf !== undefined && (typeof payload.ckf !== "string" || payload.ckf.length > 256)) {
+    throw new CryptoSecureError(E.BAD_SESSION, "session token payload invalid");
+  }
+  if (payload.jti !== undefined && (typeof payload.jti !== "string" || payload.jti.length > 256)) {
+    throw new CryptoSecureError(E.BAD_SESSION, "session token payload invalid");
+  }
   const now = opts?.now ?? Date.now();
+  if (payload.iat > now + 60_000) {
+    throw new CryptoSecureError(E.BAD_SESSION, "session token invalid");
+  }
   if (payload.exp <= now) {
     throw new CryptoSecureError(E.BAD_SESSION, "session expired", { retryable: true });
   }

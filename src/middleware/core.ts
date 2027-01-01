@@ -33,7 +33,7 @@ import { signKeyset } from "../core/keys/provider.js";
 import type { CompressionMode } from "../core/compression-policy";
 
 export type AuditEvent = {
-  kind: "reject" | "decrypt" | "pass" | "session_open" | "session_reject" | "rate_limit";
+  kind: "reject" | "decrypt" | "pass" | "session_open" | "session_reject" | "rate_limit" | "revoke" | "rotation" | "legacy_v2";
   code?: string;
   path: string;
   method: string;
@@ -79,6 +79,20 @@ export interface MiddlewareOptions {
   requireHandshakeNonce?: boolean;
   /** Max JSON body size (bytes) for pre-parse guard. */
   maxBodyBytes?: number;
+  /** Max total header bytes (approx guard). */
+  maxHeaderBytes?: number;
+  /** Max base64 field length for envelope fields (pre-parse/cost guard). */
+  maxEnvelopeFieldBytes?: number;
+  /** Max active sessions in in-memory registry. */
+  maxSessions?: number;
+  /** Uniform external error messages (default true). */
+  safeErrorMessages?: boolean;
+  /** Optional revocation store (shared/distributed revocation). */
+  revocationStore?: { isRevoked(sid: string): boolean | Promise<boolean>; revoke(sid: string): void | Promise<void> };
+  /** Optional legacy v2 decrypt-only migration hook (never silent downgrade). */
+  allowLegacyV2Decrypt?: boolean;
+  /** Legacy v2 decrypt function used only when allowLegacyV2Decrypt=true. */
+  legacyDecryptV2?: (raw: unknown, ctx: { path: string; method: string; sid?: string }) => unknown | Promise<unknown>;
   /** Optional payload schema validator (throws to reject). */
   validatePayload?: (payload: unknown, ctx: { path: string; method: string; sid: string }) => void | Promise<void>;
   /** Optional tenant resolver (included in audit / can be used in requestCtx). */
@@ -260,16 +274,31 @@ export function createMiddlewareCore(options: MiddlewareOptions): CreateCoreResu
   const maxMessagesPerSession = options.maxMessagesPerSession ?? maxCounter;
   const sessionMaxUses = options.sessionMaxUses ?? maxMessagesPerSession;
   const maxBodyBytes = options.maxBodyBytes ?? 2_000_000;
+  const maxHeaderBytes = options.maxHeaderBytes ?? 16_384;
+  const maxEnvelopeFieldBytes = options.maxEnvelopeFieldBytes ?? 2_500_000;
   const requireHandshakeNonce = options.requireHandshakeNonce ?? (strict ? true : false);
+  const isRevoked = async (sid: string) => revokedSids.has(sid) || (options.revocationStore ? !!(await options.revocationStore.isRevoked(sid)) : false);
+  const markRevoked = async (sid: string) => { revokedSids.add(sid); await options.revocationStore?.revoke(sid); };
   const requestCtx = options.requestCtx ?? ((info: CtxInfo) => strict ? `${info.method} ${info.path}` : undefined);
 
+  const safeErrorMessages = options.safeErrorMessages !== false;
   const writerError = (
     writer: TransportResponseWriter,
     status: number,
     code: string,
     msg: string,
-    audit?: { path: string; method: string; sid?: string; kid?: string; kind?: AuditEvent["kind"] },
+    audit?: { path: string; method: string; sid?: string; kid?: string; kind?: AuditEvent["kind"]; reason?: string },
   ): void => {
+    const safeMsg = safeErrorMessages ? ({
+      [E.BAD_SESSION]: "session rejected",
+      [E.BAD_ENVELOPE]: "request rejected",
+      [E.STALE_KID]: "key rotation required",
+      [E.REPLAY]: "request rejected",
+      [E.RATE_LIMIT]: "rate limit exceeded",
+      [E.LIMIT]: "request too large",
+      [E.AUTH]: "request rejected",
+      [E.INTERNAL]: "internal error",
+    } as Record<string,string>)[code] ?? "request rejected" : msg;
     writer.setStatus(status);
     writer.setHeader("x-cs-error", code);
     const m = options.metrics; if (m) { if (code === E.RATE_LIMIT) m.emit({name:'crypto_secure.rate_limit'}); else if (code === E.REPLAY) m.emit({name:'crypto_secure.replay_reject'}); else m.emit({name:'crypto_secure.reject', code, kind: audit?.kind}); }
@@ -282,8 +311,9 @@ export function createMiddlewareCore(options: MiddlewareOptions): CreateCoreResu
       sid: audit?.sid,
       kid: audit?.kid,
       status,
+      reason: audit?.reason ?? code,
     });
-    void writer.sendJson({ error: code, message: msg });
+    void writer.sendJson({ error: code, message: safeMsg });
   };
 
   async function issueSession(req: TransportRequest, provider: KeyProvider, rStore: ReplayStore): Promise<unknown> {
@@ -293,7 +323,7 @@ export function createMiddlewareCore(options: MiddlewareOptions): CreateCoreResu
       if (typeof bodyNonce !== 'string' || !bodyNonce) throw new CryptoSecureError(E.BAD_SESSION, 'handshake nonce required');
       const exp = issuedNonces.get(bodyNonce);
       if (!exp || exp < Date.now()) { issuedNonces.delete(bodyNonce); throw new CryptoSecureError(E.BAD_SESSION, 'handshake nonce invalid/expired'); }
-      issuedNonces.delete(bodyNonce);
+      issuedNonces.delete(bodyNonce); // one-time use
     }
     const dto = req.body as {
       clientKeyset?: unknown;
@@ -314,9 +344,10 @@ export function createMiddlewareCore(options: MiddlewareOptions): CreateCoreResu
     const now = Date.now();
     const exp = now + sessionTtl * 1000;
     const sid = newSessionId();
-    const ttl = typeof dto?.ttlSec === "number" ? Math.min(dto.ttlSec, sessionTtl) : sessionTtl;
+    const ttl = typeof dto?.ttlSec === "number" ? Math.min(Math.max(60, dto.ttlSec), sessionTtl) : sessionTtl;
+    const ckf = clientKeysetFingerprint(clientKeyset);
     const token = await makeSessionToken(
-      { sid, iat: now, exp: now + ttl * 1000, kid: keyset.kid },
+      { sid, iat: now, exp: now + ttl * 1000, kid: keyset.kid, ckf, jti: newSessionId() },
       (b) => provider.sign({ keyRef: "session", bytes: b }),
     );
     registry.register(sid, clientKeyset, now + ttl * 1000);
@@ -324,21 +355,34 @@ export function createMiddlewareCore(options: MiddlewareOptions): CreateCoreResu
     return { sid, token, exp: now + ttl * 1000, serverKeyset: keyset, nonce: newSessionId() };
   }
 
+
   return {
     registry,
-    revokeSession(sid: string) { registry.forget(sid); revokedSids.add(sid); },
+    revokeSession(sid: string) { void markRevoked(sid); registry.forget(sid); },
     async handle(req, writer): Promise<HandleResult> {
       try {
         // Phase 4: resolve tenant first - scopes provider + replay store per tenant.
         const tenant = options.tenant?.(req);
         const provider = providerFor(tenant);
         const rStore = replayFor(tenant);
+
+        // Header size guard (DoS)
+        const headerBytes = Object.entries(req.headers ?? {}).reduce((n, [k, v]) => n + k.length + String(v ?? "").length, 0);
+        if (headerBytes > maxHeaderBytes) {
+          writerError(writer, 431, E.LIMIT, "headers too large", { path: req.path, method: req.method, reason: "header_limit" });
+          return { done: true };
+        }
+
         if (options.rateLimit) {
           const allowed = await options.rateLimit({ headers: req.headers, path: req.path, method: req.method });
           if (!allowed) {
-            writerError(writer, 429, E.RATE_LIMIT, "rate limit exceeded", { path: req.path, method: req.method, kind: "rate_limit" });
+            writerError(writer, 429, E.RATE_LIMIT, "rate limit exceeded", { path: req.path, method: req.method, kind: "rate_limit", reason: "rate_limit" });
             return { done: true };
           }
+        }
+        if (!checkQuota(routeHits, `${req.method}:${req.path}`, options.perRouteRateLimit)) {
+          writerError(writer, 429, E.RATE_LIMIT, "route quota exceeded", { path: req.path, method: req.method, kind: "rate_limit", reason: "route_quota" });
+          return { done: true };
         }
         // Built-in key distribution endpoint
         if (req.method === "GET" && req.path === keysPath) {
@@ -361,33 +405,35 @@ export function createMiddlewareCore(options: MiddlewareOptions): CreateCoreResu
         // Session revoke endpoint
         if (req.method === "POST" && req.path === sessionPath + "/revoke") {
           const sid = (req.body as any)?.sid || req.headers["x-cs-sid"] || req.headers["x-cs-session-sid"];
-          if (typeof sid === "string") { registry.forget(sid); revokedSids.add(sid); }
-          options.onAudit?.({ kind: "pass", path: req.path, method: req.method, sid: typeof sid === "string" ? sid : undefined, status: 200 });
+          if (typeof sid === "string" && sid.length > 0 && sid.length < 512) { registry.forget(sid); await markRevoked(sid); }
+          options.onAudit?.({ ts: Date.now(), kind: "revoke", path: req.path, method: req.method, sid: typeof sid === "string" ? sid : undefined, status: 200, reason: "revoked" });
           await writer.sendJson({ ok: true });
           return { done: true };
         }
         // Session refresh endpoint (extends exp, keeps sid)
         if (req.method === "POST" && req.path === sessionPath + "/refresh") {
           const token = req.headers["x-cs-session"];
-          if (!token) { writerError(writer, 401, E.BAD_SESSION, "missing session token", { path: req.path, method: req.method }); return { done: true }; }
+          if (!token) { writerError(writer, 401, E.BAD_SESSION, "missing session token", { path: req.path, method: req.method, reason: "missing_token" }); return { done: true }; }
           try {
             const keyset = await provider.getKemKeyset();
             const payload = await verifySessionToken(token, (b, sig) => provider.verify({ keyRef: "session", bytes: b, sig }));
-            if (revokedSids.has(payload.sid)) { writerError(writer, 401, E.BAD_SESSION, "session revoked", { path: req.path, method: req.method, sid: payload.sid }); return { done: true }; }
+            if (await isRevoked(payload.sid)) { writerError(writer, 401, E.BAD_SESSION, "session revoked", { path: req.path, method: req.method, sid: payload.sid, reason: "revoked" }); return { done: true }; }
             const entry = registry.get(payload.sid);
-            if (!entry) { writerError(writer, 401, E.BAD_SESSION, "unknown session", { path: req.path, method: req.method, sid: payload.sid }); return { done: true }; }
+            if (!entry) { writerError(writer, 401, E.BAD_SESSION, "unknown session", { path: req.path, method: req.method, sid: payload.sid, reason: "unknown_session" }); return { done: true }; }
+            const ckf = payload.ckf;
+            if (ckf && ckf !== clientKeysetFingerprint(entry.clientKeyset)) { writerError(writer, 401, E.BAD_SESSION, "session binding mismatch", { path: req.path, method: req.method, sid: payload.sid, reason: "ckf_mismatch" }); return { done: true }; }
             const now = Date.now();
             const exp = now + sessionTtl * 1000;
-            const newToken = await makeSessionToken({ sid: payload.sid, iat: now, exp, kid: keyset.kid }, (b) => provider.sign({ keyRef: "session", bytes: b }));
+            const newToken = await makeSessionToken({ sid: payload.sid, iat: now, exp, kid: keyset.kid, ...(ckf ? { ckf } : {}) }, (b) => provider.sign({ keyRef: "session", bytes: b }));
             registry.refresh(payload.sid, exp);
             rStore.setExpiry(payload.sid, exp, now);
             options.metrics?.emit({name:'crypto_secure.session_open'});
-            options.onAudit?.({ ts: Date.now(), kind: "session_open", path: req.path, method: req.method, sid: payload.sid, kid: keyset.kid, status: 200 });
+            options.onAudit?.({ ts: Date.now(), kind: "session_open", path: req.path, method: req.method, sid: payload.sid, kid: keyset.kid, status: 200, reason: "refresh" });
             await writer.sendJson({ sid: payload.sid, token: newToken, exp, serverKeyset: keyset, nonce: newSessionId() });
             return { done: true };
           } catch (e) {
             const ce = e as CryptoSecureError;
-            writerError(writer, 401, ce?.code ?? E.BAD_SESSION, "session refresh rejected", { path: req.path, method: req.method, kind: "session_reject" });
+            writerError(writer, 401, ce?.code ?? E.BAD_SESSION, "session refresh rejected", { path: req.path, method: req.method, kind: "session_reject", reason: "refresh_rejected" });
             return { done: true };
           }
         }
@@ -430,40 +476,75 @@ export function createMiddlewareCore(options: MiddlewareOptions): CreateCoreResu
           return { done: true };
         }
         if (!checkQuota(sidHits, `${payload.sid}:${req.method}:${req.path}`, options.perSidRateLimit)) {
-          writerError(writer, 429, E.RATE_LIMIT, "session route quota exceeded", { path: req.path, method: req.method, sid: payload.sid, kid: payload.kid, kind: "rate_limit" });
+          writerError(writer, 429, E.RATE_LIMIT, "session route quota exceeded", { path: req.path, method: req.method, sid: payload.sid, kid: payload.kid, kind: "rate_limit", reason: "sid_route_quota" });
           return { done: true };
         }
-        if (revokedSids.has(payload.sid)) {
-          writerError(writer, 401, E.BAD_SESSION, "session revoked", { path: req.path, method: req.method, sid: payload.sid });
+        if (await isRevoked(payload.sid)) {
+          writerError(writer, 401, E.BAD_SESSION, "session revoked", { path: req.path, method: req.method, sid: payload.sid, reason: "revoked" });
           return { done: true };
         }
         if (payload.kid !== currentKeyset.kid) {
-          writerError(writer, 409, E.STALE_KID, "session bound to rotated keyset");
+          writerError(writer, 409, E.STALE_KID, "session bound to rotated keyset", { path: req.path, method: req.method, sid: payload.sid, kid: payload.kid, reason: "stale_kid" });
+          return { done: true };
+        }
+        const regEntry = registry.get(payload.sid);
+        if (payload.ckf && regEntry && payload.ckf !== clientKeysetFingerprint(regEntry.clientKeyset)) {
+          writerError(writer, 401, E.BAD_SESSION, "session binding mismatch", { path: req.path, method: req.method, sid: payload.sid, kid: payload.kid, reason: "ckf_mismatch" });
           return { done: true };
         }
         // maxBodyBytes guard (pre-parse/DoS)
         if (req.body && typeof req.body === "object") {
           const approx = JSON.stringify(req.body).length;
           if (approx > maxBodyBytes) {
-            writerError(writer, 413, E.LIMIT, "request body too large", { path: req.path, method: req.method });
+            writerError(writer, 413, E.LIMIT, "request body too large", { path: req.path, method: req.method, reason: "body_too_large" });
             return { done: true };
           }
         }
         // Version / downgrade guard
         const xver = req.headers["x-cs-version"];
         if (strictVersion && xver !== undefined && String(xver) !== "3") {
-          writerError(writer, 400, E.BAD_ENVELOPE, "unsupported protocol version", { path: req.path, method: req.method, sid: payload.sid, kid: payload.kid });
+          writerError(writer, 400, E.BAD_ENVELOPE, "unsupported protocol version", { path: req.path, method: req.method, sid: payload.sid, kid: payload.kid, reason: "bad_version_header" });
           return { done: true };
         }
         if (decryptRequestBody && req.body && typeof req.body === "object") {
           const v = (req.body as { v?: unknown }).v;
-          if (v !== undefined && v !== 3) {
-            writerError(writer, 400, E.BAD_ENVELOPE, "unsupported envelope version", { path: req.path, method: req.method, sid: payload.sid, kid: payload.kid });
+          // Legacy v2 migration kit: opt-in decrypt-only behind explicit flag, never silent downgrade.
+          if (v === 2) {
+            if (options.allowLegacyV2Decrypt && options.legacyDecryptV2) {
+              options.metrics?.emit({name:'crypto_secure.reject', code: 'LEGACY_V2', kind: 'legacy_v2'});
+              options.onAudit?.({ ts: Date.now(), kind: 'legacy_v2', code: 'LEGACY_V2', path: req.path, method: req.method, sid: payload.sid, kid: payload.kid, status: 200, reason: 'legacy_v2_decrypt' });
+              try {
+                const legacy = await options.legacyDecryptV2(req.body, { path: req.path, method: req.method, sid: payload.sid });
+                return { done: false, cs: { sid: payload.sid, kid: payload.kid, tenant: payload.tenant }, decrypted: legacy };
+              } catch (e) {
+                const ce = e as CryptoSecureError;
+                writerError(writer, 400, ce?.code ?? E.BAD_ENVELOPE, "legacy envelope rejected", { path: req.path, method: req.method, sid: payload.sid, kid: payload.kid, reason: "legacy_v2_failed" });
+                return { done: true };
+              }
+            }
+            writerError(writer, 400, E.BAD_ENVELOPE, "unsupported envelope version", { path: req.path, method: req.method, sid: payload.sid, kid: payload.kid, reason: "legacy_v2_rejected" });
             return { done: true };
           }
-          const metaCn = (req.body as { meta?: { cn?: unknown } }).meta?.cn;
+          if (v !== undefined && v !== 3) {
+            writerError(writer, 400, E.BAD_ENVELOPE, "unsupported envelope version", { path: req.path, method: req.method, sid: payload.sid, kid: payload.kid, reason: "bad_version" });
+            return { done: true };
+          }
+          // Pre-parse field size guards (DoS/cost control)
+          const envObj = req.body as Record<string, unknown>;
+          for (const f of ["kid","eky","ekx","iv","ct","t","km"] as const) {
+            const val = envObj[f];
+            if (typeof val === "string" && val.length > maxEnvelopeFieldBytes) {
+              writerError(writer, 413, E.LIMIT, "envelope field too large", { path: req.path, method: req.method, sid: payload.sid, kid: payload.kid, reason: "field_too_large" });
+              return { done: true };
+            }
+          }
+          const meta = envObj.meta as any;
+          if (meta && typeof meta === "object") {
+            if (typeof meta.sid === "string" && meta.sid.length > 512) { writerError(writer, 400, E.BAD_ENVELOPE, "invalid envelope meta", { path: req.path, method: req.method, sid: payload.sid, kid: payload.kid, reason: "meta_sid_too_large" }); return { done: true }; }
+          }
+          const metaCn = meta?.cn;
           if (typeof metaCn === "number" && (metaCn > maxCounter || metaCn > maxMessagesPerSession)) {
-            writerError(writer, 400, E.REPLAY, "counter exceeds limit", { path: req.path, method: req.method, sid: payload.sid, kid: payload.kid });
+            writerError(writer, 400, E.REPLAY, "counter exceeds limit", { path: req.path, method: req.method, sid: payload.sid, kid: payload.kid, reason: "counter_limit" });
             return { done: true };
           }
         }
@@ -540,6 +621,10 @@ export function createMiddlewareCore(options: MiddlewareOptions): CreateCoreResu
   };
 }
 
+function clientKeysetFingerprint(keyset: KemKeyset): string {
+  return `${keyset.kid}:${keyset.epoch ?? 0}:${String(keyset.mlkem ?? "").slice(0, 24)}:${String(keyset.x25519 ?? "").slice(0, 24)}`;
+}
+
 function assertClientKeyset(keyset: KemKeyset): void {
   // Client keys are used ONLY to decrypt our responses to it. Do not require
   // a server-side secret; validate structurally like server keysets.
@@ -577,6 +662,13 @@ export function createStrictMiddlewareOptions(
     decryptRequestBody: options.decryptRequestBody ?? true,
     encryptResponseBody: options.encryptResponseBody ?? true,
     requireHandshakeNonce: options.requireHandshakeNonce ?? true,
+    strictVersion: options.strictVersion ?? true,
+    safeErrorMessages: options.safeErrorMessages ?? true,
+    maxBodyBytes: options.maxBodyBytes ?? 2_000_000,
+    maxHeaderBytes: options.maxHeaderBytes ?? 16_384,
+    maxEnvelopeFieldBytes: options.maxEnvelopeFieldBytes ?? 2_500_000,
+    maxSessions: options.maxSessions ?? 200_000,
+    maxCounter: options.maxCounter ?? 2_000_000_000,
   };
 }
 

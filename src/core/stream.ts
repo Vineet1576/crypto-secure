@@ -111,7 +111,7 @@ export interface StreamEncryptResult {
   aad: Uint8Array;
   prefix: Uint8Array;
   /** Encrypt one chunk (i is 0-based). */
-  encryptChunk: (i: number, chunk: Uint8Array) => Promise<Uint8Array>;
+  encryptChunk: (i: number, chunk: Uint8Array, isFinal?: boolean) => Promise<Uint8Array>;
   dispose: () => void;
 }
 
@@ -143,7 +143,7 @@ export function startStreamEncrypt(args: {
     header,
     aad,
     prefix,
-    encryptChunk: async (i: number, chunk: Uint8Array) => {
+    encryptChunk: async (i: number, chunk: Uint8Array, isFinal = false) => {
       if (disposed) throw new CryptoSecureError(E.INTERNAL, "stream disposed");
       if (!Number.isSafeInteger(i) || i < 0 || i > MAX_STREAM_CHUNKS) throw new CryptoSecureError(E.LIMIT, "stream chunk index invalid");
       if (chunk.length > CHUNK_BYTES) throw new CryptoSecureError(E.LIMIT, "stream chunk too large");
@@ -176,6 +176,7 @@ export async function decryptStreamChunk(args: {
   header: StreamHeader;
   index: number;
   wireChunk: Uint8Array;
+  isFinal?: boolean;
 }): Promise<Uint8Array> {
   if (!Number.isSafeInteger(args.index) || args.index < 0 || args.index > MAX_STREAM_CHUNKS) {
     throw new CryptoSecureError(E.LIMIT, "stream chunk index invalid");
@@ -273,7 +274,7 @@ export async function decryptFramedChunkStream(args: {
   for (const frame of args.frames) {
     const { index, isFinal, wireChunk } = decodeFramedChunk(frame);
     v.accept(index, isFinal);
-    out.push(await decryptStreamChunk({ secret: args.secret, header: args.header, index, wireChunk }));
+    out.push(await decryptStreamChunk({ secret: args.secret, header: args.header, index, wireChunk, isFinal }));
   }
   v.assertComplete();
   return out;
