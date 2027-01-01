@@ -25,6 +25,8 @@ import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha384 } from "@noble/hashes/sha2.js";
 
 const CHUNK_BYTES = 256 * 1024; // 256 KiB
+const MAX_STREAM_CHUNKS = 16_384; // 4 GiB max at 256KiB
+const MAX_CHUNK_WIRE_BYTES = CHUNK_BYTES + 16 + 1024;
 const ENVELOPE_SALT = utf8ToBytes("crypto-secure-v3/stream-enc/v1");
 const HEADER_MAGIC = utf8ToBytes("CS3S");
 
@@ -88,6 +90,15 @@ export function decodeStreamPrefix(buf: Uint8Array): { header: StreamHeader; off
     throw new CryptoSecureError(E.BAD_ENVELOPE, "stream header invalid");
   }
   if (header.v !== PROTOCOL_VERSION) throw new CryptoSecureError(E.BAD_ENVELOPE, "stream version");
+  if (typeof header.sid !== "string" || header.sid.length === 0 || header.sid.length > 256) {
+    throw new CryptoSecureError(E.BAD_ENVELOPE, "stream sid invalid");
+  }
+  if (typeof header.cnStart !== "number" || !Number.isSafeInteger(header.cnStart) || header.cnStart <= 0) {
+    throw new CryptoSecureError(E.BAD_ENVELOPE, "stream cnStart invalid");
+  }
+  if (typeof header.noncePrefix !== "string" || header.noncePrefix.length === 0) {
+    throw new CryptoSecureError(E.BAD_ENVELOPE, "stream noncePrefix invalid");
+  }
   if (header.chunkSize !== CHUNK_BYTES) {
     throw new CryptoSecureError(E.LIMIT, "stream chunk size unsupported");
   }
@@ -134,6 +145,8 @@ export function startStreamEncrypt(args: {
     prefix,
     encryptChunk: async (i: number, chunk: Uint8Array) => {
       if (disposed) throw new CryptoSecureError(E.INTERNAL, "stream disposed");
+      if (!Number.isSafeInteger(i) || i < 0 || i > MAX_STREAM_CHUNKS) throw new CryptoSecureError(E.LIMIT, "stream chunk index invalid");
+      if (chunk.length > CHUNK_BYTES) throw new CryptoSecureError(E.LIMIT, "stream chunk too large");
       const key = streamingKey(hand.shared);
       try {
         const { ct, tag } = await aead.seal({
@@ -164,6 +177,12 @@ export async function decryptStreamChunk(args: {
   index: number;
   wireChunk: Uint8Array;
 }): Promise<Uint8Array> {
+  if (!Number.isSafeInteger(args.index) || args.index < 0 || args.index > MAX_STREAM_CHUNKS) {
+    throw new CryptoSecureError(E.LIMIT, "stream chunk index invalid");
+  }
+  if (args.wireChunk.length > MAX_CHUNK_WIRE_BYTES) {
+    throw new CryptoSecureError(E.LIMIT, "stream chunk too large");
+  }
   const root = decapsulate(args.secret, {
     eky: args.header.eky,
     ekx: args.header.ekx,
@@ -198,3 +217,64 @@ export async function decryptStreamChunk(args: {
 /** Maximum plaintext per chunk — exposed for adapter chunk sizing. */
 export type { StreamHeader as StreamWireHeader };
 export { CHUNK_BYTES, HEADER_MAGIC };
+
+
+/** Stateful sequence/end validator for streamed chunks (Phase 3 hardening). */
+export class StreamSequenceValidator {
+  private next = 0;
+  private ended = false;
+  constructor(private opts?: { maxChunks?: number; requireEnd?: boolean }) {}
+
+  accept(index: number, isFinal: boolean): void {
+    const max = this.opts?.maxChunks ?? MAX_STREAM_CHUNKS;
+    if (this.ended) throw new CryptoSecureError(E.REPLAY, "stream already ended");
+    if (!Number.isSafeInteger(index) || index < 0 || index > max) throw new CryptoSecureError(E.LIMIT, "stream chunk index invalid");
+    if (index !== this.next) throw new CryptoSecureError(E.REPLAY, "stream chunk sequence mismatch");
+    this.next++;
+    if (isFinal) this.ended = true;
+  }
+
+  assertComplete(): void {
+    if (this.opts?.requireEnd && !this.ended) throw new CryptoSecureError(E.BAD_ENVELOPE, "stream missing authenticated end");
+  }
+}
+
+
+export function encodeFramedChunk(index: number, wireChunk: Uint8Array, isFinal: boolean): Uint8Array {
+  // [4-byte len][1-byte flags][4-byte index][chunk]
+  const out = new Uint8Array(9 + wireChunk.length);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, wireChunk.length + 5); // flags+index+chunk
+  out[4] = isFinal ? 1 : 0;
+  dv.setUint32(5, index >>> 0);
+  out.set(wireChunk, 9);
+  return out;
+}
+
+export function decodeFramedChunk(buf: Uint8Array): { index: number; isFinal: boolean; wireChunk: Uint8Array; total: number } {
+  if (buf.length < 9) throw new CryptoSecureError(E.BAD_ENVELOPE, "framed chunk too short");
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const len = dv.getUint32(0);
+  if (len < 5 || buf.length < 4 + len) throw new CryptoSecureError(E.BAD_ENVELOPE, "framed chunk truncated");
+  const isFinal = buf[4] === 1;
+  const index = dv.getUint32(5);
+  const wireChunk = buf.slice(9, 4 + len);
+  return { index, isFinal, wireChunk, total: 4 + len };
+}
+
+export async function decryptFramedChunkStream(args: {
+  secret: KemKeysetSecret;
+  header: StreamHeader;
+  frames: Uint8Array[];
+  requireEnd?: boolean;
+}): Promise<Uint8Array[]> {
+  const v = new StreamSequenceValidator({ requireEnd: args.requireEnd ?? true });
+  const out: Uint8Array[] = [];
+  for (const frame of args.frames) {
+    const { index, isFinal, wireChunk } = decodeFramedChunk(frame);
+    v.accept(index, isFinal);
+    out.push(await decryptStreamChunk({ secret: args.secret, header: args.header, index, wireChunk }));
+  }
+  v.assertComplete();
+  return out;
+}

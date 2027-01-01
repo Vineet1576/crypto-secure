@@ -1,13 +1,13 @@
 {
   "name": "crypto-secure",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "author": "Vineet Rana",
   "description": "Post-quantum hybrid encryption (ML-KEM-1024 + X25519 with AES-256-GCM) with middleware for automatic request/response encryption.",
   "license": "MIT",
   "homepage": "https://github.com/Vineet1576/crypto-secure",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Vineet1576/crypto-secure.git"
+    "url": "git+https://github.com/Vineet1576/crypto-secure.git"
   },
   "bugs": {
     "url": "https://github.com/Vineet1576/crypto-secure/issues"
@@ -89,7 +89,11 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "prepublishOnly": "npm run typecheck && npm run test && npm run build"
+    "prepublishOnly": "npm run typecheck && npm run test && npm run build",
+    "audit": "npm audit --omit=dev || true",
+    "test:e2e": "npx --yes playwright test",
+    "fuzz": "vitest run tests/fuzz.spec.ts",
+    "sbom": "npx --yes @cyclonedx/cyclonedx-npm --output-file sbom.cdx.json"
   },
   "engines": {
     "node": ">=18"
@@ -100,20 +104,32 @@
     "@noble/post-quantum": "^0.7.1"
   },
   "peerDependencies": {
+    "@nestjs/common": "^10.x || ^11.x",
     "express": "^4.x || ^5.x",
     "fastify": "^5.x",
+    "ioredis": "^5.x",
     "koa": "^2.x || ^3.x",
-    "next": "^14.x || ^15.x",
-    "@nestjs/common": "^10.x || ^11.x",
-    "ioredis": "^5.x"
+    "next": "^14.x || ^15.x"
   },
   "peerDependenciesMeta": {
-    "express": { "optional": true },
-    "fastify": { "optional": true },
-    "koa": { "optional": true },
-    "next": { "optional": true },
-    "@nestjs/common": { "optional": true },
-    "ioredis": { "optional": true }
+    "express": {
+      "optional": true
+    },
+    "fastify": {
+      "optional": true
+    },
+    "koa": {
+      "optional": true
+    },
+    "next": {
+      "optional": true
+    },
+    "@nestjs/common": {
+      "optional": true
+    },
+    "ioredis": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@types/express": "^5.0.6",
@@ -124,6 +140,7 @@
     "tsup": "^9.0.0",
     "tsx": "^4.23.15",
     "typescript": "5.9",
+    "vite": "^6.4.1",
     "vitest": "^5.1.0"
   }
 }

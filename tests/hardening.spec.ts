@@ -194,3 +194,44 @@ describe("hardening: rate limit hook", () => {
     expect(c.get().body.error).toBe(E.RATE_LIMIT);
   });
 });
+
+describe("phase 0: strict profile + audit", () => {
+  it("strict preset defaults requireSession to true", async () => {
+    const { createMiddlewareCore, LocalKeyProvider, createStrictMiddlewareOptions } = await import("../src/index.js");
+    const core = createMiddlewareCore(createStrictMiddlewareOptions({
+      provider: new LocalKeyProvider({ keysetTtlSec: 3600 }),
+    }));
+    let status = 0; let body: any;
+    const writer: any = { setStatus(c: number) { status = c; return writer; }, setHeader() {}, sendJson(b: any) { body = b; } };
+    const result = await core.handle({ method: "POST", path: "/x", body: {}, headers: {}, query: {} }, writer);
+    expect(result.done).toBe(true);
+    expect(status).toBe(401);
+    expect(body.error).toBe(E.BAD_SESSION);
+  });
+
+  it("emits audit events for reject and session_open", async () => {
+    const { createMiddlewareCore, LocalKeyProvider } = await import("../src/index.js");
+    const events: any[] = [];
+    const core = createMiddlewareCore({
+      provider: new LocalKeyProvider({ keysetTtlSec: 3600 }),
+      requireSession: true,
+      onAudit: (e: any) => events.push(e),
+    });
+    // reject
+    const w1: any = { setStatus() { return w1; }, setHeader() {}, sendJson() {} };
+    await core.handle({ method: "POST", path: "/x", body: {}, headers: {}, query: {} }, w1);
+    // session open
+    const { generateClientKemKeys } = await import("../src/client/browser-kem.js");
+    const ck = generateClientKemKeys();
+    const keyset = await (core as any).handle ? (await (new LocalKeyProvider({ keysetTtlSec: 3600 })).getKemKeyset()) : null;
+    // open via core directly
+    const w2: any = { setStatus() { return w2; }, setHeader() {}, sendJson() {}, _body: null as any };
+    w2.sendJson = (b: any) => { w2._body = b; };
+    const keysRes: any = { setStatus() { return keysRes; }, setHeader() {}, sendJson(b: any) { keysRes._body = b; }, _body: null };
+    await core.handle({ method: "GET", path: "/crypto-secure/keys", body: undefined, headers: {}, query: {} }, keysRes);
+    const kid = keysRes._body.publicKey.kid;
+    await core.handle({ method: "POST", path: "/crypto-secure/session", body: { clientKeyset: ck.keyset, serverKid: kid }, headers: {}, query: {} }, w2);
+    expect(events.some(e => e.kind === "reject")).toBe(true);
+    expect(events.some(e => e.kind === "session_open" && e.sid)).toBe(true);
+  });
+});

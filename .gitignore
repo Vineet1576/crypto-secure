@@ -6,3 +6,12 @@ coverage
 .env.*
 *.tsbuildinfo
 legacy/
+
+# Generated/local (do not push)
+sbom.cdx.json
+*.tgz
+*.log
+npm-debug.log*
+.gcp-*.json
+*service-account*.json
+V3.md

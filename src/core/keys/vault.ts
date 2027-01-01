@@ -1,9 +1,9 @@
 /**
- * crypto-secure v3 — HashiCorp Vault (Community) Transit + KV provider.
+ * crypto-secure v3 ΓÇö HashiCorp Vault (Community) Transit + KV provider.
  *
  * Free and production-grade (no managed-cloud bill):
- *  - session token signing → Vault Transit sign (key=`cs3-session`)
- *  - KEM secret at rest    → Vault Transit encrypt_data (key=`cs3-kem`)
+ *  - session token signing ΓåÆ Vault Transit sign (key=`cs3-session`)
+ *  - KEM secret at rest    ΓåÆ Vault Transit encrypt_data (key=`cs3-kem`)
  *    with the base64 wrapped ciphertext stored in KV v2 at
  *    `secret/crypto-secure/kem/<kid>`
  *
@@ -32,6 +32,9 @@ import type { KeyProvider, SignRequest } from "./provider";
 
 const KV_PREFIX = "secret/data/crypto-secure/kem";
 
+function toB64Std(bytes: Uint8Array): string { return Buffer.from(bytes).toString('base64'); }
+function fromB64Std(s: string): Uint8Array { return new Uint8Array(Buffer.from(s, 'base64')); }
+
 export interface VaultTransitOptions {
   /** Vault address, e.g. http://127.0.0.1:8200 */
   address: string;
@@ -41,7 +44,7 @@ export interface VaultTransitOptions {
   sessionKey?: string;
   /** Transit key name for KEM secret wrap. Default cs3-kem */
   kemKey?: string;
-  /** Token header name — Vault standard is X-Vault-Token. */
+  /** Token header name ΓÇö Vault standard is X-Vault-Token. */
   namespace?: string;
   /** fetchFn for testability / custom transport. */
   fetchFn?: typeof fetch;
@@ -81,7 +84,7 @@ export class VaultTransitProvider implements KeyProvider {
     this.strict = opts.strict ?? false;
   }
 
-  // ─── keys ───────────────────────────────────────────────────────────────
+  // ΓöÇΓöÇΓöÇ keys ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 
   async getKemKeyset(): Promise<KemKeyset> {
     if (this.cache && this.cache.keyset.expiresAt > Date.now()) return this.cache.keyset;
@@ -121,14 +124,14 @@ export class VaultTransitProvider implements KeyProvider {
     }
   }
 
-  // ─── signing ────────────────────────────────────────────────────────────
+  // ΓöÇΓöÇΓöÇ signing ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 
   async sign(req: SignRequest): Promise<Uint8Array> {
     // Vault Transit sign: POST /v1/transit/sign/<key>
     const res = await this.vaultFetch(
       `transit/sign/${this.sessionKey}`,
       "POST",
-      { input: toB64u(req.bytes) },
+      { input: toB64Std(req.bytes) },
     );
     const dto = (await res.json()) as { data?: { signature?: string } };
     const sig = dto.data?.signature;
@@ -136,7 +139,7 @@ export class VaultTransitProvider implements KeyProvider {
     // Vault signature format: vault:v1:<base64>
     const b64 = sig.split(":").at(-1);
     if (!b64) throw new CryptoSecureError(E.KEY_PROVIDER, "Vault sign format unexpected");
-    return fromB64u(b64.replace(/-/g, "+").replace(/_/g, "/"));
+    return fromB64Std(b64);
   }
 
   async verify(req: { keyRef: string; bytes: Uint8Array; sig: Uint8Array }): Promise<boolean> {
@@ -147,7 +150,7 @@ export class VaultTransitProvider implements KeyProvider {
     return diff === 0;
   }
 
-  // ─── persistence ────────────────────────────────────────────────────────
+  // ΓöÇΓöÇΓöÇ persistence ΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇΓöÇ
 
   private async persistWrapped(input: { keyset: KemKeyset; secret: KemKeysetSecret }): Promise<void> {
     const payload = JSON.stringify({
@@ -158,7 +161,7 @@ export class VaultTransitProvider implements KeyProvider {
     const res = await this.vaultFetch(
       `transit/encrypt/${this.kemKey}`,
       "POST",
-      { plaintext: toB64u(utf8ToBytes(payload)) },
+      { plaintext: toB64Std(utf8ToBytes(payload)) },
     );
     const dto = (await res.json()) as { data?: { ciphertext?: string } };
     const ciphertext = dto.data?.ciphertext;
@@ -172,7 +175,7 @@ export class VaultTransitProvider implements KeyProvider {
   }
 
   private async readFromVault(): Promise<{ keyset: KemKeyset; secret: KemKeysetSecret } | null> {
-    // Scan latest entry only — the middleware doesn't need history today; the
+    // Scan latest entry only ΓÇö the middleware doesn't need history today; the
     // newest KV version is the current keyset (rotation = new kid entry).
     const res = await this.vaultFetch(`${KV_PREFIX}/latest`, "GET", null);
     if (!res.ok) return null;

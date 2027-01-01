@@ -17,10 +17,10 @@
  * All root keys are `Secret`-wrapped and wiped before this function returns.
  */
 import { hkdf } from "@noble/hashes/hkdf.js";
-import { sha384 } from "@noble/hashes/sha2.js";
+import { sha256, sha384 } from "@noble/hashes/sha2.js";
 
 import { E, CryptoSecureError } from "./errors";
-import { fromB64u, toB64u, utf8ToBytes, bytesToUtf8 } from "./encoding";
+import { fromB64u, toB64u, utf8ToBytes, bytesToUtf8, constantTimeEqual, concatBytes } from "./encoding";
 import { Secret, randomBytes, secureZero } from "./memory";
 
 import {
@@ -65,6 +65,8 @@ export interface EncryptEnvelopeOptions {
   maxPadBytes?: number;
   maxPayloadBytes?: number;
   aead?: AEAD;
+  /** Optional key commitment (adds km field; verified if present). */
+  keyCommitment?: boolean;
 }
 
 export interface DecryptEnvelopeOptions {
@@ -76,6 +78,8 @@ export interface DecryptEnvelopeOptions {
   ctx?: string;
   maxPayloadBytes?: number;
   aead?: AEAD;
+  /** Verify key commitment if present. */
+  requireKeyCommitment?: boolean;
 }
 
 /** AES-256-GCM envelope key from the KEM root (HKDF domain-separated). */
@@ -114,8 +118,12 @@ export async function encryptV3Envelope(
         crypto.getRandomValues(iv);
         const aad = buildAAD(meta, opts.keyset.kid, opts.ctx);
         let sealed: { ct: Uint8Array; tag: Uint8Array };
+        let km: string | undefined;
         try {
           sealed = await aead.seal({ key, iv, plaintext: processed.body, aad });
+          if (opts.keyCommitment) {
+            km = toB64u(sha256(concatBytes(key, aad, iv, sealed.tag, sealed.ct)));
+          }
         } finally {
           secureZero(aad);
         }
@@ -130,6 +138,7 @@ export async function encryptV3Envelope(
           cd: processed.codec,
           pl: processed.padLen,
           meta,
+          ...(km ? { km } : {}),
         };
       } finally {
         secureZero(key);
@@ -182,6 +191,16 @@ export async function decryptV3Envelope(
         }
 
         // 5. GCM open — E_AUTH on any tamper (AAD, tag, ct, key all covered)
+        // Optional key commitment check (defense-in-depth)
+        if (env.km) {
+          const expected = sha256(concatBytes(key, aad, iv, tag, ct));
+          const got = fromB64u(env.km);
+          if (!constantTimeEqual(expected, got)) {
+            throw new CryptoSecureError(E.AUTH, "key commitment mismatch");
+          }
+        } else if (opts.requireKeyCommitment) {
+          throw new CryptoSecureError(E.BAD_ENVELOPE, "missing key commitment");
+        }
         let body!: Uint8Array;
         try {
           body = await aead.open({ key, iv, ct, tag, aad });

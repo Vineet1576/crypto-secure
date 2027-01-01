@@ -11,7 +11,9 @@ export {
   type HandleResult,
   type RequestContext,
   type CtxInfo,
+  type AuditEvent,
   createInMemoryRateLimiter,
+  createStrictMiddlewareOptions,
 } from "./middleware/core.js";
 export {
   createExpressMiddleware,
@@ -25,3 +27,15 @@ export { createNestGuard } from "./middleware/nest.js";
 export { SecureClient, type KeyManagerOptions, type FetchLike } from "./client/key-manager.js";
 export { encryptStreamPump, decryptStreamPump } from "./core/stream-node.js";
 export { startStreamEncrypt, decryptStreamChunk } from "./core/stream.js";
+
+export { createEdgeShield, type EdgeShieldOptions } from "./middleware/edge-shield.js";
+
+export { saveEncryptedJson, loadEncryptedJson, type EncryptedJsonStoreOptions } from "./core/keys/file-keystore.js";
+
+export { StreamSequenceValidator } from "./core/stream.js";
+
+export { InMemoryMetricsSink, OtelMetricsSink, type MetricsSink, type MetricsEvent, type OtelLikeMeter, type OtelLikeCounter } from "./core/metrics.js";
+
+export { NamespacedReplayStore } from "./core/replay.js";
+
+export { encodeFramedChunk, decodeFramedChunk, decryptFramedChunkStream } from "./core/stream.js";

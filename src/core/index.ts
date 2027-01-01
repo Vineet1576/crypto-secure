@@ -51,6 +51,9 @@ export {
 export {
   KeyProvider,
   LocalKeyProvider,
+  keysetSigningBytes,
+  signKeyset,
+  verifyKeysetSignatureEd25519,
   type SignRequest,
 } from "./keys/provider";
 export { VaultTransitProvider, type VaultTransitOptions } from "./keys/vault";
@@ -73,3 +76,13 @@ export {
   startStreamEncrypt,
   type StreamHeader,
 } from "./stream";
+
+export { saveEncryptedJson, loadEncryptedJson, type EncryptedJsonStoreOptions } from "./keys/file-keystore.js";
+
+export { StreamSequenceValidator } from "./stream.js";
+
+export { InMemoryMetricsSink, OtelMetricsSink, type MetricsSink, type MetricsEvent, type OtelLikeMeter, type OtelLikeCounter } from "./metrics.js";
+
+export { NamespacedReplayStore } from "./replay.js";
+
+export { encodeFramedChunk, decodeFramedChunk, decryptFramedChunkStream } from "./stream.js";

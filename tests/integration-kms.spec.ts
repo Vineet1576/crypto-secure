@@ -7,11 +7,11 @@ const hasGcp = !!process.env.GCP_PROJECT_ID && (!!process.env.GOOGLE_APPLICATION
 describe.skipIf(!hasVault)("integration: Vault Transit (env-gated)", () => {
   it("signs/verifies and round-trips an envelope", async () => {
     const provider = new VaultTransitProvider({
-      addr: process.env.VAULT_ADDR!,
+      address: process.env.VAULT_ADDR!,
       token: process.env.VAULT_TOKEN!,
-      mount: process.env.VAULT_TRANSIT_MOUNT ?? "transit",
-      keyName: process.env.VAULT_TRANSIT_KEY ?? "crypto-secure",
-      kvMount: process.env.VAULT_KV_MOUNT ?? "secret",
+      sessionKey: process.env.VAULT_TRANSIT_KEY ?? "cs3-session",
+      kemKey: process.env.VAULT_KEM_KEY ?? "cs3-kem",
+      namespace: process.env.VAULT_NAMESPACE,
     });
     const keyset = await provider.getKemKeyset();
     expect(keyset.v).toBe(3);
@@ -32,11 +32,15 @@ describe.skipIf(!hasVault)("integration: Vault Transit (env-gated)", () => {
 
 describe.skipIf(!hasGcp)("integration: GCP KMS (env-gated)", () => {
   it("wraps/unwraps and round-trips an envelope", async () => {
+    const { InMemoryBlobStore } = await import("../src/core/keys/gcp.js");
     const provider = new GcpKmsAutokeyProvider({
-      projectId: process.env.GCP_PROJECT_ID!,
+      project: process.env.GCP_PROJECT_ID!,
       location: process.env.GCP_KMS_LOCATION ?? "global",
       keyRing: process.env.GCP_KMS_KEYRING ?? "crypto-secure",
-      key: process.env.GCP_KMS_KEY ?? "crypto-secure-kek",
+      signKeyId: process.env.GCP_KMS_SIGN_KEY ?? "crypto-secure-sign",
+      kemKeyId: process.env.GCP_KMS_KEM_KEY ?? "crypto-secure-kek",
+      accessToken: process.env.GCP_ACCESS_TOKEN,
+      storage: new InMemoryBlobStore(),
     });
     const keyset = await provider.getKemKeyset();
     expect(keyset.v).toBe(3);

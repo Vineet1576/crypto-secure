@@ -210,3 +210,17 @@ export class StatelessReplayStore implements ReplayStore {
     void sid; void exp; void now;
   }
 }
+
+
+/** Tenant-namespaced replay store wrapper (Phase 4 isolation). */
+export class NamespacedReplayStore implements ReplayStore {
+  constructor(private inner: ReplayStore, private namespace: string) {}
+  private k(sid: string): string { return `${this.namespace}\u0000${sid}`; }
+  checkAndAdvance(sid: string, cn: number, now: number): boolean | Promise<boolean> {
+    return this.inner.checkAndAdvance(this.k(sid), cn, now);
+  }
+  setExpiry(sid: string, exp: number, now: number): void | Promise<void> {
+    return this.inner.setExpiry(this.k(sid), exp, now);
+  }
+  prune(now: number): void { this.inner.prune?.(now); }
+}

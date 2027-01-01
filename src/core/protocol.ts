@@ -70,6 +70,8 @@ export interface V3Envelope {
   pl: number;
   /** mandatory replay/session metadata */
   meta: V3Meta;
+  /** optional key commitment (SHA-256 over key+aad+iv+tag+ct), base64url */
+  km?: W;
 }
 
 /** Canonical AAD bound into every v3 GCM operation.
@@ -127,6 +129,9 @@ export function parseV3Envelope(raw: unknown): V3Envelope {
   if (typeof e.pl !== "number" || !Number.isSafeInteger(e.pl) || e.pl < 0 || e.pl > 4096) {
     throw new CryptoSecureError(E.BAD_ENVELOPE, "envelope.pl invalid");
   }
+  if (e.km !== undefined && (typeof e.km !== "string" || e.km.length > 128)) {
+    throw new CryptoSecureError(E.BAD_ENVELOPE, "envelope.km invalid");
+  }
   // size guards BEFORE base64 work (limits base64 decode cost)
   const maxLen = DEFAULT_MAX_CIPHER_BYTES;
   const cipherB64 = e.ct as string;
@@ -153,6 +158,7 @@ export function parseV3Envelope(raw: unknown): V3Envelope {
     cd: e.cd as "gzip" | "identity",
     pl: e.pl as number,
     meta,
+    ...(typeof e.km === "string" ? { km: e.km as string } : {}),
   };
 }
 

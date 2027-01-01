@@ -11,6 +11,7 @@
  * Transport-agnostic: pass any `fetchFn` (global fetch, supertest wrapper,
  * Axios shim) — the library itself makes no HTTP calls of its own.
  */
+import { ed25519 } from "@noble/curves/ed25519.js";
 import {
   E,
   CryptoSecureError,
@@ -41,6 +42,11 @@ export interface FetchLike {
   }>;
 }
 
+export interface PinStore {
+  get(key: string): Promise<string | null> | string | null;
+  set(key: string, value: string): Promise<void> | void;
+}
+
 export interface KeyManagerOptions {
   fetchFn: FetchLike;
   /** Base URL, e.g. "https://api.example.com" (no trailing slash). */
@@ -51,6 +57,12 @@ export interface KeyManagerOptions {
   autoRehandshake?: boolean;
   /** TLS-fingerprint pinning of the first keyset observed (TOFU). */
   pinning?: "none" | "tofu";
+  /** Optional persistence for TOFU pin (default: in-memory). */
+  pinStore?: PinStore;
+  /** Pin store key (default: baseUrl+keysPath). */
+  pinKey?: string;
+  /** Request context bound into AAD (must match server). */
+  requestCtx?: (info: { method: string; path: string }) => string | undefined;
   /** Force fresh keyset fetch instead of trusting cache. */
   forceRefresh?: boolean;
   compressionMode?: BrowserEncryptOptions["compressionMode"];
@@ -69,6 +81,8 @@ export class SecureClient {
   private opts: Required<Pick<KeyManagerOptions, "autoRehandshake">> & KeyManagerOptions;
   private serverKeyset: KemKeyset | null = null;
   private serverPin: string | null = null;
+  private serverSigningPublicKey: string | null = null;
+  private handshakeNonce: string | null = null;
   private client: ReturnType<typeof generateClientKemKeys> | null = null;
   private session: SessionState | null = null;
   /** Response-direction replay store (server → client counters). */
@@ -94,26 +108,55 @@ export class SecureClient {
         retryable: true,
       });
     }
-    const raw = (await res.json()) as { publicKey?: KemKeyset } | KemKeyset;
-    const keyset = (raw && typeof raw === "object" && "publicKey" in raw
+    const raw = (await res.json()) as { publicKey?: KemKeyset; sig?: string; alg?: string; signingPublicKey?: { alg: string; publicKey: string } } | KemKeyset;
+    const keyset = (raw && typeof raw === "object" && "publicKey" in (raw as any)
       ? (raw as { publicKey: KemKeyset }).publicKey
       : raw) as KemKeyset;
     assertKeyset(keyset);
-    if (this.opts.pinning === "tofu") {
-      if (this.serverPin === null) {
-        this.serverPin = keysetFingerprintOf(keyset);
-      } else if (this.serverPin !== keysetFingerprintOf(keyset)) {
-        // Server keyset changed under TOFU pinning — verify rotation & re-pin.
-        throw new CryptoSecureError(
-          E.KEYSET_PIN,
-          "server keyset changed under TOFU pinning — verify rotation & re-pin",
-        );
+    const sig = (raw as any)?.sig as string | undefined;
+    const signingPublicKey = (raw as any)?.signingPublicKey as { alg: string; publicKey: string } | undefined;
+    let sigValid = false;
+    if (sig && signingPublicKey?.alg === "ed25519" && typeof signingPublicKey.publicKey === "string") {
+      sigValid = verifyKeysetSigEd25519(keyset, sig, signingPublicKey.publicKey);
+      if (!sigValid) {
+        throw new CryptoSecureError(E.KEYSET_PIN, "server keyset signature invalid");
       }
     }
+    const fp = keysetFingerprintOf(keyset);
+    const pinKey = this.opts.pinKey ?? `pin:${this.opts.baseUrl ?? ""}${this.opts.keysPath ?? "/crypto-secure/keys"}`;
+    if (this.opts.pinning === "tofu") {
+      if (this.serverPin === null && this.opts.pinStore) {
+        const stored = await this.opts.pinStore.get(pinKey);
+        if (stored) {
+          try { const parsed = JSON.parse(stored) as { fp?: string; pub?: string | null }; this.serverPin = parsed.fp ?? stored; this.serverSigningPublicKey = parsed.pub ?? null; }
+          catch { this.serverPin = stored; }
+        }
+      }
+      if (this.serverPin === null) {
+        this.serverPin = fp;
+        this.serverSigningPublicKey = signingPublicKey?.publicKey ?? null;
+        if (this.opts.pinStore) await this.opts.pinStore.set(pinKey, JSON.stringify({ fp: this.serverPin, pub: this.serverSigningPublicKey }));
+      } else if (this.serverPin !== fp) {
+        // Keyset changed: require a valid signature from a known/new signing key.
+        const trustedPub = this.serverSigningPublicKey ?? signingPublicKey?.publicKey ?? null;
+        const verified = !!(sig && trustedPub && verifyKeysetSigEd25519(keyset, sig, trustedPub));
+        if (!verified) {
+          throw new CryptoSecureError(
+            E.KEYSET_PIN,
+            "server keyset changed under TOFU pinning - verified rotation required",
+          );
+        }
+        this.serverPin = fp;
+        if (signingPublicKey?.publicKey) this.serverSigningPublicKey = signingPublicKey.publicKey;
+        if (this.opts.pinStore) await this.opts.pinStore.set(pinKey, JSON.stringify({ fp: this.serverPin, pub: this.serverSigningPublicKey }));
+      }
+    } else if (sig && !sigValid) {
+      throw new CryptoSecureError(E.KEYSET_PIN, "server keyset signature invalid");
+    }
+    this.handshakeNonce = typeof (raw as any)?.nonce === 'string' ? (raw as any).nonce : null;
     this.serverKeyset = keyset;
     return keyset;
   }
-
   /** Full handshake: keyset → client keys → session token. */
   async openSession(): Promise<void> {
     if (!this.serverKeyset || this.opts.forceRefresh) await this.refreshKeyset();
@@ -129,6 +172,7 @@ export class SecureClient {
         clientKeyset: this.client.keyset,
         serverKid: this.serverKeyset!.kid,
         ttlSec: this.opts.sessionTtlSec,
+        ...(this.handshakeNonce ? { clientNonce: this.handshakeNonce } : {}),
       }),
     });
     if (!res.ok) {
@@ -246,7 +290,8 @@ export class SecureClient {
     const method = opts?.method ?? "POST";
     for (let attempt = 0; attempt < 2; attempt++) {
       await this.ensureSession();
-      const { envelope, headers } = await this.encryptRequest(payload, { ctx: opts?.ctx });
+      const ctx = opts?.ctx ?? this.opts.requestCtx?.({ method, path });
+      const { envelope, headers } = await this.encryptRequest(payload, { ctx });
       const res = await this.opts.fetchFn(`${this.opts.baseUrl ?? ""}${path}`, {
         method,
         headers: { ...opts?.extraHeaders, ...headers, "content-type": "application/json" },
@@ -291,6 +336,35 @@ export class SecureClient {
 }
 
 /** TODO(Phase 3): full fingerprint wiring — quota-safe local copy for now. */
+
+function keysetSigningBytes(keyset: KemKeyset): Uint8Array {
+  const canon = JSON.stringify({
+    v: keyset.v,
+    kid: keyset.kid,
+    epoch: keyset.epoch,
+    mlkem: keyset.mlkem,
+    x25519: keyset.x25519,
+    expiresAt: keyset.expiresAt ?? 0,
+  });
+  return new TextEncoder().encode("crypto-secure-v3/keyset/v1\n" + canon);
+}
+
+function b64uDecode(s: string): Uint8Array {
+  const b64 = s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (s.length % 4)) % 4);
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function verifyKeysetSigEd25519(keyset: KemKeyset, sigB64u: string, publicKeyB64u: string): boolean {
+  try {
+    return ed25519.verify(b64uDecode(sigB64u), keysetSigningBytes(keyset), b64uDecode(publicKeyB64u));
+  } catch {
+    return false;
+  }
+}
+
 function keysetFingerprintOf(keyset: KemKeyset): string {
-  return `${keyset.kid}:${keyset.epoch}:${keyset.mlkem.slice(0, 16)}`;
+  return `${keyset.kid}:${keyset.epoch}:${keyset.mlkem.slice(0, 24)}:${keyset.x25519.slice(0, 24)}`;
 }

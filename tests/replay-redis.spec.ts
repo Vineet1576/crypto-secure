@@ -48,4 +48,25 @@ describe("RedisReplayStore (in-memory fake)", () => {
     await store.checkAndAdvanceAsync("a", 1);
     expect(await store.checkAndAdvanceAsync("b", 1)).toBe(true);
   });
+
+
+  it("atomic lua path (eval) advances and rejects races", async () => {
+    const map = new Map<string, { v: string; ttlAt: number }>();
+    const client: any = {
+      async get(key: string) { const e = map.get(key); if(!e || e.ttlAt < Date.now()) { map.delete(key); return null; } return e.v; },
+      async set(key: string, value: string, _mode: string, ttlSec: number) { map.set(key, { v: value, ttlAt: Date.now() + ttlSec*1000 }); return "OK"; },
+      async del(key: string) { return map.delete(key) ? 1 : 0; },
+      async eval(_script: string, _n: number, key: string, cn: string, ttl: number) {
+        const cur = map.get(key);
+        if (cur && Number(cn) <= Number(cur.v)) return 0;
+        map.set(key, { v: String(cn), ttlAt: Date.now() + Number(ttl)*1000 });
+        return 1;
+      }
+    };
+    const store = new RedisReplayStore(client);
+    await store.bindExpiryAsync("s", Date.now() + 60_000);
+    expect(await store.checkAndAdvanceAsync("s", 1)).toBe(true);
+    expect(await store.checkAndAdvanceAsync("s", 1)).toBe(false);
+    expect(await store.checkAndAdvanceAsync("s", 2)).toBe(true);
+  });
 });
