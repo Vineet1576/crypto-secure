@@ -39,7 +39,8 @@ export function loadEncryptedJson<T = unknown>(opts: EncryptedJsonStoreOptions):
   const tag = Buffer.from(payload.tag, "base64url");
   const ct = Buffer.from(payload.ct, "base64url");
   const key = deriveKey(opts.password, salt);
-  const decipher = createDecipheriv("aes-256-gcm", key, iv);
+  if (tag.length !== 16) throw new Error("invalid auth tag length");
+  const decipher = createDecipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
   decipher.setAuthTag(tag);
   const pt = Buffer.concat([decipher.update(ct), decipher.final()]);
   return JSON.parse(pt.toString("utf8")) as T;
